@@ -1281,6 +1281,11 @@ impl<F: FileProvider + Clone> Session<F> {
         &self,
         files: &[(PathBuf, CookedFile)],
     ) -> Vec<(cache::cache_db::CacheKey, Vec<u8>)> {
+        // Each record's key fingerprints that file's closure. The wasm reactor has no database, so the
+        // fingerprints would be built and dropped — about three seconds on `<bits/stdc++.h>`.
+        if self.store.database().is_none() {
+            return Vec::new();
+        }
         let prepare = |(path, cooked): &(PathBuf, CookedFile)| {
             self.store.prepare_a_cooked_record(path, cooked)
         };

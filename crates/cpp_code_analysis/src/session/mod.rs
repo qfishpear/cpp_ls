@@ -820,8 +820,9 @@ pub struct Session<F: FileProvider = DiskFiles> {
     definitions: std::sync::Mutex<MacroDefinitions>,
     /// **The project's translation units that have been read as programs** — see [Session::read_the_unit].
     ///
-    /// Cleared wherever [Session::units] is: a unit read is a reading of the same timeline, so anything that
-    /// moves inside it makes this list a claim about a reading that no longer describes its closure.
+    /// Cleared when a file's directive **text** changes ([`DirectivesMoved::environment`]). An edit that only
+    /// shifts later directives down the file changes their offsets (`layout`) and drops the in-memory timeline,
+    /// but the program's includes, macros and conditions are the same, so the program is not read again.
     units_read: HashSet<String>,
     /// **Interfaces a request path read directly**, without the pump's `units_read` mark.
     ///

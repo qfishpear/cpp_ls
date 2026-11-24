@@ -81,7 +81,9 @@ const COMMIT_A_SLICE: usize = 4;
 /// ```
 ///
 /// Sixteen is the middle: it spreads the decode over the cores without making one insert a stall a request can feel.
-const COOK_A_SLICE: usize = 16;
+/// The wasm reactor cooks the slice on the same turn that serves requests, and one core cannot overlap them.
+/// Two files keep a turn under the pause a keystroke can feel; the native pool still takes sixteen.
+const COOK_A_SLICE: usize = if cfg!(target_arch = "wasm32") { 2 } else { 16 };
 
 /// **How much of a drain one read hold is allowed to do.**
 ///
