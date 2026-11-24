@@ -25,7 +25,7 @@ async fn response(connection: &Connection) -> Response {
 async fn a_cancelled_request_answers_without_waiting_for_its_work() {
     let (server, client) = Connection::memory();
     let context = ServerContext::new(
-        Arc::new(server),
+        super::outbound_from_connection(Arc::new(server)),
         ClientCapabilities::default(),
         ClientId::Other,
         None,
@@ -58,7 +58,7 @@ async fn a_cancelled_request_answers_without_waiting_for_its_work() {
 async fn a_change_that_starts_does_not_cancel_a_request_that_has_asked() {
     let (server, client) = Connection::memory();
     let context = ServerContext::new(
-        Arc::new(server),
+        super::outbound_from_connection(Arc::new(server)),
         ClientCapabilities::default(),
         ClientId::Other,
         None,

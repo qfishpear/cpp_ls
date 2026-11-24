@@ -72,7 +72,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle, ThreadId};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// **The stack every compute thread is created with.**
 ///
@@ -368,60 +370,73 @@ impl Compute {
     /// `shutdown_timeout` already makes that trade — and later [`Compute::run`] calls execute inline, so a caller
     /// cannot hang on a pool that is no longer there.
     pub fn shutdown(&self, grace: Duration) {
-        let Inner::Pool(pool) = &*self.inner else {
-            return;
-        };
+        // **Wasm has no pool to join.** `Condvar::wait_timeout` on the single-threaded WASI
+        // condvar is `clock_nanosleep`, which imports `poll_oneoff`. This reactor does not provide
+        // that import. An inline compute — the only one the browser builds — already returns at
+        // the pool match, but the wait has to be absent from the wasm compile or the import stays
+        // in the module and instantiation fails.
+        #[cfg(target_arch = "wasm32")]
         {
-            let Ok(mut state) = pool.state.lock() else {
+            let _ = (self, grace);
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Inner::Pool(pool) = &*self.inner else {
                 return;
             };
-            state.stopping = true;
-            state.interactive.clear();
-            state.background.clear();
-        }
-        // **A scope's queued jobs are cancelled the same way**, so a caller waiting for its scope is released rather
-        // than left waiting for work that will never run. The `Queued` drop calls the cancel callback, which is what
-        // decrements the scope's pending count.
-        if let Ok(mut scopes) = pool.scopes.lock() {
-            for weak in scopes.drain(..) {
-                if let Some(scope) = weak.upgrade()
-                    && let Ok(mut queue) = scope.queue.lock()
-                {
-                    queue.clear();
+            {
+                let Ok(mut state) = pool.state.lock() else {
+                    return;
+                };
+                state.stopping = true;
+                state.interactive.clear();
+                state.background.clear();
+            }
+            // **A scope's queued jobs are cancelled the same way**, so a caller waiting for its scope is released rather
+            // than left waiting for work that will never run. The `Queued` drop calls the cancel callback, which is what
+            // decrements the scope's pending count.
+            if let Ok(mut scopes) = pool.scopes.lock() {
+                for weak in scopes.drain(..) {
+                    if let Some(scope) = weak.upgrade()
+                        && let Ok(mut queue) = scope.queue.lock()
+                    {
+                        queue.clear();
+                    }
                 }
             }
-        }
-        pool.work.notify_all();
+            pool.work.notify_all();
 
-        let deadline = Instant::now() + grace;
-        let Ok(mut remaining) = pool.remaining.lock() else {
-            return;
-        };
-        while *remaining > 0 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
+            let deadline = Instant::now() + grace;
+            let Ok(mut remaining) = pool.remaining.lock() else {
+                return;
+            };
+            while *remaining > 0 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                remaining = pool
+                    .finished
+                    .wait_timeout(remaining, left)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
             }
-            remaining = pool
-                .finished
-                .wait_timeout(remaining, left)
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .0;
-        }
-        let all_finished = *remaining == 0;
-        drop(remaining);
+            let all_finished = *remaining == 0;
+            drop(remaining);
 
-        let handles = pool
-            .threads
-            .lock()
-            .ok()
-            .and_then(|mut threads| threads.take());
-        let Some(handles) = handles else {
-            return;
-        };
-        if all_finished {
-            for handle in handles {
-                let _ = handle.join();
+            let handles = pool
+                .threads
+                .lock()
+                .ok()
+                .and_then(|mut threads| threads.take());
+            let Some(handles) = handles else {
+                return;
+            };
+            if all_finished {
+                for handle in handles {
+                    let _ = handle.join();
+                }
             }
         }
     }
@@ -772,9 +787,29 @@ impl Scope<'_> {
             if *pending == 0 {
                 break;
             }
+            // **Wasm cannot wait.** The same `poll_oneoff` import as [`Compute::shutdown`]: a timed
+            // condvar wait does not belong in this module. Inline `spawn` already ran the job on
+            // this thread, so the queue is empty. A job still queued runs here instead of sleeping.
+            // Pending work with an empty queue would be a job on another thread, and wasm has none.
+            #[cfg(target_arch = "wasm32")]
+            {
+                drop(pending);
+                let job = self
+                    .state
+                    .queue
+                    .lock()
+                    .ok()
+                    .and_then(|mut queue| queue.pop_front());
+                if let Some(job) = job {
+                    job.run();
+                    continue;
+                }
+                panic!("scope waited on wasm with pending jobs and an empty queue");
+            }
             // **A bounded wait rather than a prediction about who publishes next.** A job can be queued between the
             // check above and this wait; the publisher notifies, but that notify can arrive before the wait begins.
             // Two milliseconds is far below a parse and keeps the loop honest without a deadlock.
+            #[cfg(not(target_arch = "wasm32"))]
             let _ = self
                 .state
                 .finished

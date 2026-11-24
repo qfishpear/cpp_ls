@@ -284,8 +284,7 @@ inspect facts    --fixture "a.cpp=struct S { int x; };" --file a.cpp
 - [`docs/configuration.md`](docs/configuration.md) — `.cppls.toml`, the compilation database, include paths and
   standards
 - [`docs/cpp-check.md`](docs/cpp-check.md) — project-wide checks outside an editor
-  lifecycle of a load (the design that replaces the rayon index pool)
-  failure modes, and the implementation plan
+- [`docs/browser-host.md`](docs/browser-host.md) — running this wasm build in a browser worker
 
 ## AI assistance
 

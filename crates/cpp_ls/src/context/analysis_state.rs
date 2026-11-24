@@ -676,7 +676,18 @@ impl AnalysisState {
         .flatten()
     }
 
+    /// Read one queued file and, when it was committed, tell the pump the queue has changed.
     pub async fn read_queued_file(&self, path: &std::path::Path) -> bool {
+        let committed = self.read_queued_file_silently(path).await;
+        if committed {
+            self.wake();
+        }
+        committed
+    }
+
+    /// [`AnalysisState::read_queued_file`] without the wake. For the pump itself: it is already running, and the
+    /// notification would only make its next idle wait return at once.
+    pub async fn read_queued_file_silently(&self, path: &std::path::Path) -> bool {
         let guard = self.file_read_gate.clone().lock_owned().await;
         let path = path.to_path_buf();
         let gathered = self
@@ -687,25 +698,12 @@ impl AnalysisState {
         let Some((Some(materials), guard)) = gathered else {
             return false;
         };
-        let prepared = tokio::task::spawn_blocking(move || (materials.read(), guard)).await;
-        let (prepared, _guard) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => {
-                log::error!("the background file read failed: {error}");
-                return false;
-            }
-        };
-        let committed = self
-            .update_session("commit a file read", move |session| {
-                session.commit_a_file_read(prepared)
-            })
-            .await
-            .unwrap_or(false);
-        if committed {
-            self.wake();
-        }
-        committed
+        let (prepared, _guard) = crate::rt::offload(move || (materials.read(), guard)).await;
+        self.update_session("commit a file read", move |session| {
+            session.commit_a_file_read(prepared)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub async fn render_cooks(
@@ -963,7 +961,7 @@ impl AnalysisState {
     /// permit, so a wake that arrives before this call is not lost — but a stall would leave the index empty for
     /// the rest of the session, and one lock acquisition a second is a cheap way never to find out.
     pub async fn wait_for_work(&self, timeout: Duration) -> bool {
-        tokio::time::timeout(timeout, self.work.notified())
+        crate::rt::timeout(timeout, self.work.notified())
             .await
             .is_ok()
     }
@@ -989,7 +987,7 @@ impl AnalysisState {
         at_most: Duration,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> bool {
-        let deadline = Instant::now() + at_most;
+        let deadline = crate::rt::now() + at_most;
         loop {
             if cancel.is_cancelled() {
                 return false;
@@ -1000,7 +998,7 @@ impl AnalysisState {
             {
                 return true;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(crate::rt::now());
             if left.is_zero() {
                 return false;
             }
@@ -1082,7 +1080,7 @@ impl AnalysisState {
         at_most: Duration,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> bool {
-        let deadline = Instant::now() + at_most;
+        let deadline = crate::rt::now() + at_most;
         loop {
             if cancel.is_cancelled() {
                 return false;
@@ -1097,7 +1095,7 @@ impl AnalysisState {
             if settled {
                 return true;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(crate::rt::now());
             if left.is_zero() {
                 return false;
             }
@@ -1134,6 +1132,21 @@ impl AnalysisState {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Move the editing clock back. The quiet period before a whole-program read is wall time, and a test that
+    /// waited it out would be waiting on a clock the virtual executor does not advance.
+    #[cfg(test)]
+    pub fn pretend_a_pause(&self, for_how_long: Duration) -> bool {
+        let mut slot = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(session) = slot.as_mut() else {
+            return false;
+        };
+        session.pretend_a_pause(for_how_long);
+        true
+    }
+
     /// The provider chain a session is opened over — the same files the live session reads.
     ///
     /// A test's way in: it builds a session with [`Session::with_config`] over *this* chain (no compiler is run) to
@@ -1154,25 +1167,19 @@ impl AnalysisState {
     ) -> Option<Session<DiskFiles>> {
         let files = self.files.clone();
         let compute = self.compute.clone();
-        match tokio::task::spawn_blocking(move || {
-            let session =
-                Session::open_with_config_file(root, files, filter, config_file.as_deref())
-                    .with_compute(compute);
-            let restored = session.load_the_sharing();
-            if restored > 0 {
-                log::info!("restored {restored} shared contribution(s) from the last run");
-            }
-            session
-        })
-        .await
-        {
-            Ok(session) => Some(session),
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => {
-                log::error!("failed to construct a workspace session: {error}");
-                None
-            }
-        }
+        Some(
+            crate::rt::offload(move || {
+                let session =
+                    Session::open_with_config_file(root, files, filter, config_file.as_deref())
+                        .with_compute(compute);
+                let restored = session.load_the_sharing();
+                if restored > 0 {
+                    log::info!("restored {restored} shared contribution(s) from the last run");
+                }
+                session
+            })
+            .await,
+        )
     }
 
     pub async fn install_session(&self, session: Session<DiskFiles>) {
@@ -1937,6 +1944,7 @@ mod tests {
 /// **The readiness contract is non-blocking when there is no analysis and never writes.** A request that arrives
 /// before a workspace is open gets the protocol's "not ready" or a provisional answer; it does not create a session,
 /// catch a file up or take the write lock.
+#[cfg(test)]
 #[tokio::test]
 async fn readiness_policies_are_the_ones_the_handlers_describe() {
     let state = AnalysisState::new();
@@ -1975,6 +1983,7 @@ async fn readiness_policies_are_the_ones_the_handlers_describe() {
 /// **A batch of independent items runs on the pool, and answers in the order it was given.** Rendering a slice's
 /// cooks and decoding its stored records are that shape, and running them one after another was the last serial step
 /// on the cooking path.
+#[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_batch_maps_on_the_pool_in_order() {
     use std::sync::atomic::{AtomicUsize, Ordering};

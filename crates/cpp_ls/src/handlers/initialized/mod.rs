@@ -157,9 +157,9 @@ pub async fn initialized_handler(
     // **Debounced persistence, one background writer at a time.** Editing only marks a file; this task wakes after
     // two seconds and writes at most what has been quiet, under the read side of the analysis.
     let persistence = context.clone();
-    tokio::spawn(async move {
+    crate::rt::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            crate::rt::sleep(std::time::Duration::from_secs(2)).await;
             persistence.analysis().persist_cooked().await;
         }
     });
@@ -214,7 +214,8 @@ pub async fn start_analysis(context: ServerContextSnapshot) {
             // **`CPPLS_NO_WATCH` is an A/B switch, not a setting**: with it set no OS watcher runs, which is how a
             // run can tell whether the watcher's own loop is what burns a core and grows the process. The project's
             // own answer is `[workspace] native_watch = false`, which is a decision rather than a probe — a checkout
-            // whose events are noise, or a reader who would rather trust the editor.
+            // whose events are noise, or a reader who would rather trust the editor. The reactor has no inotify;
+            // the browser pushes changes itself.
             let watching_off = context
                 .analysis()
                 .with_snapshot(|session| {
@@ -226,11 +227,13 @@ pub async fn start_analysis(context: ServerContextSnapshot) {
                         .is_some_and(|wanted| !wanted)
                 })
                 .unwrap_or(false);
-            if watching_off {
-                log::info!(
-                    "the native watcher is off: the project's own configuration says \
-                     `[workspace] native_watch = false`"
-                );
+            if watching_off || crate::rt::on_executor() {
+                let reason = if crate::rt::on_executor() {
+                    ""
+                } else {
+                    ": the project's own configuration says `[workspace] native_watch = false`"
+                };
+                log::info!("the native watcher is off{reason}");
             } else if let Err(error) = context
                 .native_watcher()
                 .start(
@@ -493,7 +496,7 @@ fn report_project_configuration(context: &ServerContextSnapshot) {
 /// every query in a file the user has typed in would be "not read yet" — so the pump is what makes an edit visible
 /// again, and it is one task rather than a rule every handler would have to remember.
 async fn index_in_background(context: ServerContextSnapshot, version: i64, load: LoadIndicator) {
-    tokio::spawn(async move {
+    crate::rt::spawn(async move {
         let mut first_pass = true;
         let mut last_diagnostic_revision = None;
         // What the last slice left to do — see the drain below, which is the moment a file's **cooked** reading
@@ -547,7 +550,7 @@ async fn index_in_background(context: ServerContextSnapshot, version: i64, load:
             let applied_now = context.inbox().applied();
             if applied_now != last_applied {
                 last_applied = applied_now;
-                tokio::time::sleep(A_QUIET_MOMENT).await;
+                crate::rt::sleep(A_QUIET_MOMENT).await;
                 continue;
             }
             // A reload bumps the version and starts a pump of its own: this one stops rather than racing it for
@@ -562,9 +565,10 @@ async fn index_in_background(context: ServerContextSnapshot, version: i64, load:
                 .with_snapshot(|session| session.next_open_file_to_read())
                 .flatten();
             if let Some(path) = open_file
-                && context.analysis().read_queued_file(&path).await
+                && context.analysis().read_queued_file_silently(&path).await
             {
                 was_pending = true;
+                crate::rt::yield_now().await;
                 continue;
             }
 
@@ -696,10 +700,15 @@ async fn index_in_background(context: ServerContextSnapshot, version: i64, load:
                             sizes.cooked_declarations,
                             session.memory_report()
                         );
+                        // `std::env::temp_dir()` panics on WASI ("no filesystem on wasm"), and the browser has no
+                        // `%TEMP%` for a reporter to open anyway.
+                        #[cfg(not(target_arch = "wasm32"))]
                         let _ = std::fs::write(
                             std::env::temp_dir().join("cpp_ls-memory.txt"),
                             report,
                         );
+                        #[cfg(target_arch = "wasm32")]
+                        let _ = report;
 
                         // **The pages are deliberately not handed back.** What was worth having is
                         // the *number* — `MemoryReport` in the file above — and the budgets that
@@ -1121,7 +1130,7 @@ async fn index_in_background(context: ServerContextSnapshot, version: i64, load:
                 if did_nothing {
                     context.analysis().wait_for_work(IDLE_WAIT).await;
                 } else {
-                    tokio::task::yield_now().await;
+                    crate::rt::yield_now().await;
                 }
                 continue;
             }
@@ -1155,7 +1164,7 @@ async fn index_in_background(context: ServerContextSnapshot, version: i64, load:
                     // Go round again rather than publish an answer computed before they were read: the next pass
                     // reads them in slices, and the end-of-drain refresh below runs once they are in.
                     was_pending = true;
-                    tokio::task::yield_now().await;
+                    crate::rt::yield_now().await;
                     continue;
                 }
             }
@@ -1175,7 +1184,7 @@ async fn index_in_background(context: ServerContextSnapshot, version: i64, load:
                     .persist_the_unit_records(program, from, RECORDS_A_ROUND)
                     .await;
                 records_owed = (written > 0).then_some((program, from + written));
-                tokio::task::yield_now().await;
+                crate::rt::yield_now().await;
                 continue;
             }
 
@@ -1302,6 +1311,17 @@ async fn index_in_background(context: ServerContextSnapshot, version: i64, load:
                             None,
                             Some("reading the program for the compiler's view".to_string()),
                         );
+                    }
+                    crate::rt::yield_now().await;
+                    // An edit during the yield drops the open file's summary. The program read is of the text that
+                    // edit wrote, so the summary has to be that text before the read looks. One queued file, and
+                    // only when the queue has one: a quiet period with nothing edited finds nothing here.
+                    if let Some(path) = context
+                        .analysis()
+                        .with_snapshot(|session| session.next_open_file_to_read())
+                        .flatten()
+                    {
+                        let _ = context.analysis().read_queued_file_silently(&path).await;
                     }
                     // **Then breathe.** A project has one program per translation unit, and a pump that read them
                     // back to back would peg a core for minutes after every pause; one idle tick between them is
@@ -1474,7 +1494,7 @@ mod tests {
     async fn a_built_session_receives_the_latest_buffer_at_installation() {
         let (connection, _client) = Connection::memory();
         let server = ServerContext::new(
-            Arc::new(connection),
+            crate::context::outbound_from_connection(Arc::new(connection)),
             ClientCapabilities::default(),
             ClientId::Other,
             None,
@@ -1514,7 +1534,7 @@ mod tests {
     async fn a_session_built_for_an_old_workspace_is_not_installed() {
         let (connection, _client) = Connection::memory();
         let server = ServerContext::new(
-            Arc::new(connection),
+            crate::context::outbound_from_connection(Arc::new(connection)),
             ClientCapabilities::default(),
             ClientId::Other,
             None,
